@@ -9,18 +9,23 @@
 Windows 作为 **BLE GATT Server（外设/发送端）**，手机作为 **BLE GATT Client（主机/接收端）**。
 
 ### 1. 设备广播基本参数
-- **设备广播名称 (Device Name)**：`CarHUD` （必须完全匹配，手机依靠此名字锁死扫描）
+- **设备广播名称 (Device Name)**：默认为 `CarHUD`（用户可在 App 的蓝牙卡片中**手动修改为任意名称**，手机端将自动使用该名称进行扫描匹配）
 - **连接性**：Connectable（可连接句柄）
 - **广播间隔 (Advertising Interval)**：200ms
+
+> [!TIP]
+> 如果用户在手机端将设备名清空（留白），App 会自动进入**全扫描模式**：扫描所有 BLE 设备并逐一连接，然后通过 Service UUID 来验证是否是目标 GATT Server。用户也可以直接在 Windows 上提前将手机与电脑配对（bonded），App 启动时会优先检测已配对设备中是否有 UUID 匹配的目标。
 
 ### 2. 统一 GATT 服务与特征值定义
 为了通过手机端的强制安全校验，必须将读特征值绑定描述符：
 
 | 属性 | 规格 / UUID | 允许的操作 (Properties) | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Primary Service** | `6A500001-87F4-4A7D-9C52-123456789001` | - | 主服务通道 |
-| **Characteristic** | `6A500002-87F4-4A7D-9C52-123456789001` | **READ**, **NOTIFY** | 核心数据读/通知特征 |
-| **Descriptor (CCCD)**| `00002902-0000-1000-8000-00805f9b34fb` | **WRITE**, **READ** | 客户端向此 CCCD 写入 `0x01` 激活 Notify 通道 |
+| **Primary Service** | `6A500001-87F4-4A7D-9C52-123456789001` | - | 主服务通道（以下所有特征均挂在此服务下） |
+| **数据特征（既有）** | `6A500002-87F4-4A7D-9C52-123456789001` | **READ**, **NOTIFY** | 核心 OBD 车况数据读/通知特征 |
+| **命令特征（V1.5 新增）** | `6A500003-87F4-4A7D-9C52-123456789001` | **WRITE（带应答）** | 手机 → 板端写入查询命令（如 `get_ip`） |
+| **IP 应答特征（V1.5 新增）** | `6A500004-87F4-4A7D-9C52-123456789001` | **READ**, **NOTIFY** | 板端 → 手机 Notify 返回 eth0/wlan0 的 IPv4 信息 |
+| **Descriptor (CCCD)**| `00002902-0000-1000-8000-00805f9b34fb` | **WRITE**, **READ** | 客户端向此 CCCD 写入 `0x01` 激活 Notify 通道（数据特征与 IP 特征各挂一个） |
 
 ---
 
@@ -66,6 +71,102 @@ Windows 作为 **BLE GATT Server（外设/发送端）**，手机作为 **BLE GA
 | **空气流量** | `maf` | Float | g/s | `0110` | 质量空气流量计物理读数 |
 | **剩余油量** | `fuel_level`| Float | % | `012F` | 迈锐宝直读副油箱剩余百分比 |
 | **状态状态** | `status` | String | - | - | 通信无断连发送 `"OK"`，ECU报错发 `"ERROR"` |
+
+---
+
+## 📡 板端 IPv4 查询协议（V1.5 新增，独立特征）
+
+手机端控制面板新增「板端IPV4」卡片：BLE 连接成功后**自动**查询一次板端 `eth0` / `wlan0` 的 IPv4 地址，之后可点击「刷新」手动重查；获取不到时显示 `0.0.0.0`。
+
+### 1. 请求（手机 → 板端）
+手机向**命令特征** `6A500003-87F4-4A7D-9C52-123456789001` 写入 UTF-8 JSON（WRITE，带应答）：
+
+```json
+{"ver":1,"cmd":"get_ip"}
+```
+
+### 2. 应答（板端 → 手机）
+板端从**IP 应答特征** `6A500004-87F4-4A7D-9C52-123456789001` 以 Notify 发送 UTF-8 JSON：
+
+```json
+{
+    "ver": 1,
+    "ts": 1766123456789,
+    "eth0": "192.168.1.100",
+    "wlan0": "192.168.0.15",
+    "status": "OK"
+}
+```
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `ver` | Int | 协议版本，固定 `1` |
+| `ts` | Long | 板端 Unix 毫秒时间戳 |
+| `eth0` | String | 板端 `ifconfig eth0` 的 IPv4；**无地址/接口不存在时发 `"0.0.0.0"`**（或省略该字段，Android 自动规整为 `0.0.0.0`） |
+| `wlan0` | String | 板端 `ifconfig wlan0` 的 IPv4；同上 |
+| `status` | String | 与既有协议一致：`"OK"` / `"ERROR"` |
+
+### 3. 交互时序
+
+```
+手机端                               板端
+  │  GATT Connect + MTU 512          │
+  │  Discover Services               │
+  │  订阅 6A500002 CCCD (0x2902)      │
+  │  订阅 6A500004 CCCD (0x2902)      │
+  │  ★ 连接就绪 → 自动写 6A500003     │
+  │     {"ver":1,"cmd":"get_ip"} ──→ │
+  │                                  │ 执行 ifconfig eth0 / wlan0
+  │  ←── Notify 6A500004 ─────────── │ 返回 {"eth0":...,"wlan0":...}
+  │  UI「板端IPV4」卡片更新            │
+  │  （用户点刷新 → 再次写 get_ip）   │
+```
+
+### 4. 板端实现要点（下位机）
+
+> [!IMPORTANT]
+> 1. 两条新特征必须挂在**同一主服务** `6A500001` 下，否则 Android 端无法发现。
+> 2. `6A500003`：Properties = **WRITE（带应答）**，No Encryption。收到 `{"ver":1,"cmd":"get_ip"}` 后执行 `ifconfig eth0` / `ifconfig wlan0`（或 `ip -4 addr show`）解析 IPv4；**无地址/接口不存在时回复 `"0.0.0.0"`**。
+> 3. `6A500004`：Properties = **READ + NOTIFY**，必须挂 CCCD 描述符 `0x2902`；手机订阅后从该特征 Notify 应答。
+> 4. 建议收到命令后 50ms 内异步应答，避免阻塞 OBD 数据推送循环。
+> 5. **向后兼容**：旧板端未实现这两条特征时，Android 连接不受影响（命令特征缺失则 IP 卡片恒显示 `0.0.0.0`，刷新时提示未连接板端）。
+
+板端参考实现（Python，适用于带 `ifconfig` 的 Linux 板）：
+
+```python
+import json
+import re
+import subprocess
+import time
+
+
+def get_ipv4(ifname: str) -> str:
+    """读取指定网卡的 IPv4；失败/无地址返回 0.0.0.0"""
+    try:
+        out = subprocess.check_output(["ifconfig", ifname], text=True, timeout=1)
+        m = re.search(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)", out)
+        return m.group(1) if m else "0.0.0.0"
+    except Exception:
+        return "0.0.0.0"
+
+
+def on_cmd_received(raw: bytes):
+    """绑定到命令特征 6A500003 的写回调"""
+    try:
+        cmd = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return
+    if cmd.get("cmd") == "get_ip":
+        resp = {
+            "ver": 1,
+            "ts": int(time.time() * 1000),
+            "eth0": get_ipv4("eth0"),
+            "wlan0": get_ipv4("wlan0"),
+            "status": "OK",
+        }
+        # 从 IP 应答特征 6A500004 以 Notify 发出（具体调用依所用 BLE 协议栈而定）
+        ip_char.notify(json.dumps(resp).encode("utf-8"))
+```
 
 ---
 

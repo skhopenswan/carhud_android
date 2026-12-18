@@ -49,6 +49,21 @@ CarHUD 基于标准 **MVVM + 状态总线（Repository）** 分层。由于 Andr
 5. 🎨 [OverlayView.kt](app/src/main/java/com/example/carhud/ui/OverlayView.kt) (极炫高对比度车载 UI 界面)
    - 纯 Jetpack Compose 二维表格式仪表。
 
+### V1.5 新增：BLE 特征与数据分发（板端 IP 查询）
+
+BLE 主服务下共有 3 条特征，均在 [BleConstants.kt](app/src/main/java/com/example/carhud/ble/BleConstants.kt) 中定义：
+
+| 常量 | UUID | 用途 |
+|------|------|------|
+| `CHARACTERISTIC_UUID` | `6A500002-...` | OBD 车况数据 Notify（READ+NOTIFY）→ 更新 `CarRepository.carData` |
+| `COMMAND_CHARACTERISTIC_UUID` | `6A500003-...` | 命令写入（WRITE）→ `BleManager.requestBoardIp()` 写 `{"ver":1,"cmd":"get_ip"}` |
+| `IP_INFO_CHARACTERISTIC_UUID` | `6A500004-...` | 板端 IP 应答 Notify（READ+NOTIFY）→ 更新 `CarRepository.boardIpInfo` |
+
+- 解析分发在 `BleManager.handleCharacteristicData(charUuid, rawData)`：按特征 UUID 路由到 `CarData` 或 `BoardIpInfo`（模型见 `model/BoardIpInfo.kt`）。
+- CCCD 订阅严格串行（数据特征 → IP 特征），全部成功后才置 `CONNECTED`，并在 `finishConnect()` 中自动调用 `requestBoardIp()`。
+- 两条新特征均为**可选**：旧板端不提供时连接不受影响，IP 卡片恒显示 `0.0.0.0`。
+- 断开/异常时 `clearConnectionRefs()` 会清理特征引用并 `CarRepository.resetBoardIpInfo()` 复位显示。
+
 ---
 
 ## 🛠️ 下一步开发：如何新增一个 OBD 参数字段？

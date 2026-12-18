@@ -2,16 +2,15 @@ package com.example.carhud.repository
 
 import android.content.Context
 import com.example.carhud.ble.BleConnectionState
+import com.example.carhud.model.BoardIpInfo
 import com.example.carhud.model.CarData
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * 全局共享的汽车数据及样式设置仓（采用线程安全的单例设计）。
- * V1.2.2:
- * 1. 使用 SharedPreferences 实现所有设置项（夜间模式、透明度、字体大小、模拟开关等）的本地持久化。
- * 2. 扩宽字体缩放比例 (Font Multiplier) 调高上限，改为 0.5f ~ 2.5f，确保分屏/宽屏或小窗状态下都能有极致的信息利用率。
+ * 全局共享的汽车数据及样式设置仓（线程安全单例）。
+ * V1.3: 新增可配置的 BLE 目标设备名（targetDeviceName），支持持久化。
  */
 object CarRepository {
 
@@ -26,11 +25,11 @@ object CarRepository {
     private val _connectionState = MutableStateFlow(BleConnectionState.DISCONNECTED)
     val connectionState: StateFlow<BleConnectionState> = _connectionState.asStateFlow()
 
-    // 3. 模拟测试 (Mock Data) 开关状态 （支持持久化）
+    // 3. 模拟测试 (Mock Data) 开关状态
     private val _isMockModeState = MutableStateFlow(false)
     val isMockMode: StateFlow<Boolean> = _isMockModeState.asStateFlow()
 
-    // 4. UI 悬浮窗样式定制属性（支持持久化）
+    // 4. UI 样式属性
     private val _overlayTransparency = MutableStateFlow(0.85f)
     val overlayTransparency: StateFlow<Float> = _overlayTransparency.asStateFlow()
 
@@ -43,23 +42,30 @@ object CarRepository {
     private val _isNightMode = MutableStateFlow(true)
     val isNightMode: StateFlow<Boolean> = _isNightMode.asStateFlow()
 
+    // 5. ★ 用户可配置的目标 BLE 设备名（默认 "CarHUD"，支持持久化）
+    private val _targetDeviceName = MutableStateFlow("CarHUD")
+    val targetDeviceName: StateFlow<String> = _targetDeviceName.asStateFlow()
+
+    // 6. ★ 板端 IPv4 信息（来自 BLE 特征 6A500004 Notify，未获取时显示 0.0.0.0）
+    private val _boardIpInfo = MutableStateFlow(BoardIpInfo())
+    val boardIpInfo: StateFlow<BoardIpInfo> = _boardIpInfo.asStateFlow()
+
     /**
-     * 初始化仓库方法。应当在 MainActivity.onCreate 之前调用，
-     * 自动从 SharedPreferences 加载上次运行时的个性化样式，确保参数重加载！
+     * 初始化仓库。从 SharedPreferences 恢复全部 UI 及连接配置。
      */
     fun init(context: Context) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         sharedPrefs = sp
 
         _overlayTransparency.value = sp.getFloat("transparency", 0.85f)
-        // 支持 0.5f - 2.5f 的宽广可调空间
-        _fontSizeMultiplier.value = sp.getFloat("font_multiplier", 1.0f).coerceIn(0.5f, 2.5f)
-        _isOverlayLocked.value = sp.getBoolean("overlay_locked", false)
-        _isNightMode.value = sp.getBoolean("night_mode", true)
-        _isMockModeState.value = sp.getBoolean("mock_mode", false)
+        _fontSizeMultiplier.value   = sp.getFloat("font_multiplier", 1.0f).coerceIn(0.5f, 2.5f)
+        _isOverlayLocked.value      = sp.getBoolean("overlay_locked", false)
+        _isNightMode.value          = sp.getBoolean("night_mode", true)
+        _isMockModeState.value      = sp.getBoolean("mock_mode", false)
+        _targetDeviceName.value     = sp.getString("ble_device_name", "CarHUD") ?: "CarHUD"
     }
 
-    // 数据及状态修改公共事件，每次 set 自动保存至本地闪存，达到持久常驻
+    // ── 数据修改 ──
 
     fun updateCarData(data: CarData) {
         _carData.value = data
@@ -75,15 +81,15 @@ object CarRepository {
     }
 
     fun updateTransparency(value: Float) {
-        val coerced = value.coerceIn(0.2f, 1.0f)
-        _overlayTransparency.value = coerced
-        sharedPrefs?.edit()?.putFloat("transparency", coerced)?.apply()
+        val v = value.coerceIn(0.2f, 1.0f)
+        _overlayTransparency.value = v
+        sharedPrefs?.edit()?.putFloat("transparency", v)?.apply()
     }
 
     fun updateFontSizeMultiplier(value: Float) {
-        val coerced = value.coerceIn(0.5f, 2.5f) // 扩展可调空间
-        _fontSizeMultiplier.value = coerced
-        sharedPrefs?.edit()?.putFloat("font_multiplier", coerced)?.apply()
+        val v = value.coerceIn(0.5f, 2.5f)
+        _fontSizeMultiplier.value = v
+        sharedPrefs?.edit()?.putFloat("font_multiplier", v)?.apply()
     }
 
     fun updateOverlayLock(locked: Boolean) {
@@ -91,8 +97,30 @@ object CarRepository {
         sharedPrefs?.edit()?.putBoolean("overlay_locked", locked)?.apply()
     }
 
-    fun updateNightMode(nightMode: Boolean) {
-        _isNightMode.value = nightMode
-        sharedPrefs?.edit()?.putBoolean("night_mode", nightMode)?.apply()
+    fun updateNightMode(night: Boolean) {
+        _isNightMode.value = night
+        sharedPrefs?.edit()?.putBoolean("night_mode", night)?.apply()
+    }
+
+    /** ★ 更新并持久化目标 BLE 设备名 */
+    fun updateTargetDeviceName(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isNotEmpty()) {
+            _targetDeviceName.value = trimmed
+            sharedPrefs?.edit()?.putString("ble_device_name", trimmed)?.apply()
+        }
+    }
+
+    /** ★ 更新板端 IP 信息（空白字段统一规整为 0.0.0.0） */
+    fun updateBoardIpInfo(info: BoardIpInfo) {
+        _boardIpInfo.value = info.copy(
+            eth0 = info.eth0.ifBlank { "0.0.0.0" },
+            wlan0 = info.wlan0.ifBlank { "0.0.0.0" }
+        )
+    }
+
+    /** ★ 断开连接后复位板端 IP 显示 */
+    fun resetBoardIpInfo() {
+        _boardIpInfo.value = BoardIpInfo()
     }
 }
